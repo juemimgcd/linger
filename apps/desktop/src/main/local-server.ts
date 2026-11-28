@@ -4,6 +4,7 @@ import {
   closeSync,
   createReadStream,
   existsSync,
+  lstatSync,
   openSync,
   readFileSync,
 } from "node:fs";
@@ -69,6 +70,7 @@ import {
 import {
   markNativeRuntimeVerified,
   nativeRuntimeVerified,
+  preserveNativeRuntimeEntries,
   NATIVE_RUNTIME_DIRECTORY,
   readNativeRuntime,
 } from "@linger/local-installation/native-runtime";
@@ -3192,6 +3194,10 @@ export class LocalServerModule implements Module {
   ): Promise<string> {
     const directory = path.join(home, "desktop", "source", sha256.slice(0, 16));
     await this.#stageDirectory(directory, signal, async () => {
+      if (lstatSync(directory, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error(
+          `Cannot stage a linked release directory: ${directory}`,
+        );
       const hasMarker = await isFile(path.join(directory, SOURCE_MARKER));
       const valid =
         hasMarker &&
@@ -3204,13 +3210,17 @@ export class LocalServerModule implements Module {
           this.#ctx?.log.warn("local_server.source_damaged", {
             source: path.basename(directory),
           });
-        if (hasMarker || existsSync(directory)) await removeRetrying(directory);
+        if (hasMarker || existsSync(directory)) {
+          await this.#preserveRuntime(directory, home);
+          signal.throwIfAborted();
+          await removeRetrying(directory);
+        }
         await unpack(directory);
         signal.throwIfAborted();
         if (!(await isFile(path.join(directory, SOURCE_MARKER))))
           throw new Error("The source package is not a Linger source tree");
       }
-      await this.#ensureSourceAssets(directory, sha256, signal, options);
+      await this.#ensureSourceAssets(directory, home, sha256, signal, options);
     });
     return directory;
   }
@@ -3260,6 +3270,7 @@ export class LocalServerModule implements Module {
 
   async #ensureSourceAssets(
     directory: string,
+    home: string,
     sha256: string,
     signal: AbortSignal,
     options: StageSourceOptions,
@@ -3276,7 +3287,7 @@ export class LocalServerModule implements Module {
         installerDirectory,
       );
     const runRuntime = () =>
-      this.#ensureNativeRuntime(directory, sha256, signal, options);
+      this.#ensureNativeRuntime(directory, home, sha256, signal, options);
     const results = await Promise.allSettled([
       logTimings
         ? this.#timed("teamhub_binaries", runBinaries, timingExtra)
@@ -3325,6 +3336,7 @@ export class LocalServerModule implements Module {
   // full development checkouts can still fall back to installing from source.
   async #ensureNativeRuntime(
     repo: string,
+    home: string,
     sha256: string,
     signal: AbortSignal,
     options: StageSourceOptions = {},
@@ -3355,18 +3367,21 @@ export class LocalServerModule implements Module {
       }
       return;
     }
+    const current = await readNativeRuntime(directory).catch(() => undefined);
+    if (
+      bundle.target === target &&
+      bundle.sourceArchiveSha256 === sha256 &&
+      current?.target === target &&
+      current.sourceArchiveSha256 === sha256 &&
+      (await nativeRuntimeVerified(directory))
+    )
+      return;
+    if (existsSync(directory)) await this.#preserveRuntime(repo, home);
+    signal.throwIfAborted();
     let replacing = false;
     try {
       if (bundle.target !== target || bundle.sourceArchiveSha256 !== sha256)
         throw new Error("The bundled services are for another source package");
-      const current = await readNativeRuntime(directory).catch(() => undefined);
-      if (
-        current?.target === target &&
-        current.sourceArchiveSha256 === sha256 &&
-        (await nativeRuntimeVerified(directory))
-      )
-        return;
-      signal.throwIfAborted();
       if (reportProgress)
         this.#advance("download", 0.05, "Unpacking Linger services…");
       replacing = true;
@@ -3405,10 +3420,10 @@ export class LocalServerModule implements Module {
       if (logTimings)
         await this.#timed(
           "native_runtime_mark_verified",
-          () => markNativeRuntimeVerified(directory),
+          () => markNativeRuntimeVerified(directory, true),
           timingExtra,
         );
-      else await markNativeRuntimeVerified(directory);
+      else await markNativeRuntimeVerified(directory, true);
       this.#ctx?.log.info("local_server.native_runtime", { target });
     } catch (error) {
       if (replacing || !signal.aborted)
@@ -3671,6 +3686,15 @@ export class LocalServerModule implements Module {
     }
   }
 
+  async #preserveRuntime(repo: string, home: string): Promise<void> {
+    const recovery = await preserveNativeRuntimeEntries(repo, home);
+    if (recovery)
+      this.#ctx?.log.warn("local_server.runtime_files_preserved", {
+        source: path.basename(repo),
+        ...recovery,
+      });
+  }
+
   #schedulePruneSources(
     home: string,
     keep: readonly (string | undefined)[],
@@ -3737,6 +3761,20 @@ export class LocalServerModule implements Module {
         });
         continue;
       }
+      try {
+        await this.#preserveRuntime(folder, home);
+      } catch (error) {
+        this.#ctx?.log.warn("local_server.runtime_recovery_failed", {
+          source: path.basename(folder),
+          error: String(error),
+        });
+        continue;
+      }
+      if (
+        isProtected(path.basename(folder), folder) ||
+        this.#abort.signal.aborted
+      )
+        continue;
       await rm(folder, { recursive: true, force: true }).catch(() => undefined);
     }
   }

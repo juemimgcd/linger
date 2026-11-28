@@ -34,7 +34,12 @@ import {
 } from "./native-dependencies.js";
 import { linuxNodeFdHygieneArgs } from "./native-process-fds.js";
 import { readLiveKitSettings, startNativeLiveKit } from "./native-livekit.js";
-import { checkNativeRuntime } from "./native-runtime.js";
+import {
+  checkNativeRuntime,
+  managedRuntimeParent,
+  preserveNativeRuntimeEntries,
+} from "./native-runtime.js";
+import { lingerHome } from "./home.js";
 import { checkTeamhubBinaries } from "./teamhub-binaries.js";
 import { sourceRegion } from "@linger/service-kit";
 import { npmRegistryEnvironment } from "./npm-registry.js";
@@ -979,8 +984,12 @@ async function runNativeSource(
         message: "Choose a Harness before starting native source.",
         details: { code: "SETUP_SELECTION_REQUIRED" },
       };
-    // The desktop owns its instance and ships a new source package with
-    // each update, so its instance follows the bundled checkout.
+    // Reject a linked release before configuration resolves the checkout and its assets.
+    const managedRelease =
+      options.externalComputer === true &&
+      Boolean(
+        await managedRuntimeParent(options.repo, options.home ?? lingerHome()),
+      );
     const configured = await prepareNativeConfiguration(options.repo, {
       ...options,
       rebindSource: options.externalComputer,
@@ -1456,6 +1465,7 @@ async function runNativeSource(
         // The desktop puts the TeamHub binaries it ships into the checkout,
         // and unpacks the services it built into the checkout.
         let checked = "";
+        let runtimeMismatch: Error | undefined;
         const [binaries, bundled] = await Promise.all([
           timed(
             "Checking the bundled TeamHub binaries",
@@ -1467,9 +1477,27 @@ async function runNativeSource(
                 "Checking the bundled Native services",
                 () =>
                   checkNativeRuntime(current.source!.repo, {
+                    managedRelease,
                     signal,
+                    invalid: async (error) => {
+                      const recovery = await preserveNativeRuntimeEntries(
+                        options.repo,
+                        home,
+                      );
+                      runtimeMismatch = recovery
+                        ? new Error(
+                            `${error.message} Recovered runtime files (${recovery.files.join(", ")}) in ${recovery.destination}.`,
+                            { cause: error },
+                          )
+                        : error;
+                      emit({
+                        kind: "log",
+                        stage,
+                        message: `${runtimeMismatch.message}\n`,
+                      });
+                    },
                     checked: (how, files) => {
-                      checked = `, ${files} files by ${how === "sizes" ? "size" : "sha256"}`;
+                      checked = `, ${files} files by ${how === "hashes" ? "sha256" : how === "sizes_and_entries" ? "size and entry hashes" : "size"}`;
                     },
                   }),
                 { detail: (state) => ` (${state}${checked})` },
@@ -1495,8 +1523,9 @@ async function runNativeSource(
         ) {
           throw new Error(
             bundled === "removed"
-              ? "The bundled offline Linger services are damaged and could not be verified. Reinstall Linger to restore them."
+              ? `The bundled offline Linger services are damaged and could not be verified. Reinstall Linger to restore them. ${runtimeMismatch?.message ?? ""}`
               : "The bundled offline Linger services are unavailable (for example due to an incomplete install or Linux older than glibc 2.35) and this release does not include source files to build them. Reinstall Linger to restore them.",
+            { cause: runtimeMismatch },
           );
         }
         if (binaries !== "absent")

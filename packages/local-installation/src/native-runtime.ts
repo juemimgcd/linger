@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 
 // The services Native runs, built by a desktop release from the source package
@@ -14,7 +23,8 @@ export const NATIVE_RUNTIME_SCHEMA = 1;
 // Records that the runtime matched files.json once, keyed by that file's
 // sha256: the desktop writes it after unpacking an archive it verified, and
 // checkNativeRuntime after hashing every file. A runtime with a matching
-// record is checked by size only; hashing its ~11k files took Windows
+// record is checked by size, with hashes for known release entry points.
+// Hashing its ~11k files took Windows
 // (with Defender scanning each read) about six minutes on every install.
 export const NATIVE_RUNTIME_VERIFIED = "verified.json";
 // Files hashed or checked at once.
@@ -111,13 +121,25 @@ export async function readNativeRuntime(
 // Records that the runtime in `directory` matches its current files.json.
 export async function markNativeRuntimeVerified(
   directory: string,
+  bundled = false,
 ): Promise<void> {
-  const sha256 = createHash("sha256")
-    .update(await readFile(path.join(directory, NATIVE_RUNTIME_FILES)))
-    .digest("hex");
+  const bytes = await readFile(path.join(directory, NATIVE_RUNTIME_FILES));
+  const files = createHash("sha256").update(bytes).digest("hex");
+  // Only a freshly unpacked release manifest establishes the recovery reference.
+  const bundledFiles = bundled
+    ? (JSON.parse(bytes.toString("utf8")) as NativeRuntime).files
+    : undefined;
+  const entries = bundledFiles
+    ? Object.fromEntries(
+        ENTRIES.filter((entry) => bundledFiles[entry]).map((entry) => [
+          entry,
+          bundledFiles[entry]!.sha256,
+        ]),
+      )
+    : (await verificationRecord(directory))?.entries;
   const file = path.join(directory, NATIVE_RUNTIME_VERIFIED);
   const staged = `${file}.${process.pid}.tmp`;
-  await writeFile(staged, JSON.stringify({ files: sha256 }));
+  await writeFile(staged, JSON.stringify({ files, entries }));
   await rename(staged, file);
 }
 
@@ -127,17 +149,23 @@ export async function markNativeRuntimeVerified(
 export async function nativeRuntimeVerified(
   directory: string,
 ): Promise<boolean> {
-  const recorded = await verifiedFor(directory);
+  const recorded = (await verificationRecord(directory))?.files;
   const manifest = await readManifest(directory).catch(() => undefined);
   return recorded !== undefined && recorded === manifest?.sha256;
 }
 
-async function verifiedFor(directory: string): Promise<string | undefined> {
+async function verificationRecord(directory: string): Promise<
+  | {
+      files: string;
+      entries?: Record<string, string>;
+    }
+  | undefined
+> {
   try {
     const record = JSON.parse(
       await readFile(path.join(directory, NATIVE_RUNTIME_VERIFIED), "utf8"),
-    ) as { files?: unknown };
-    return typeof record.files === "string" ? record.files : undefined;
+    ) as { files: string; entries?: Record<string, string> };
+    return typeof record.files === "string" ? record : undefined;
   } catch {
     return undefined;
   }
@@ -149,6 +177,62 @@ async function digest(file: string) {
   return hash.digest("hex");
 }
 
+/** Returns the canonical managed parent, rejecting a link in place of the release itself. */
+export async function managedRuntimeParent(repo: string, home: string) {
+  const release = path.basename(repo);
+  if (!/^[0-9a-f]{16}$/.test(release)) return;
+  const parent = await realpath(path.dirname(repo));
+  const managed = path.join(home, "desktop", "source");
+  if (
+    parent !==
+    (await realpath(managed).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    }))
+  )
+    return;
+  if ((await lstat(repo)).isSymbolicLink())
+    throw new Error(
+      `Cannot replace runtime files through a linked release directory: ${repo}`,
+    );
+  return parent;
+}
+
+/** Saves edited release entry points before a managed checkout is retired.
+ * Legacy verification records cannot identify edits to a re-hashed manifest,
+ * so all four entry points are retained once for those releases. */
+export async function preserveNativeRuntimeEntries(repo: string, home: string) {
+  const parent = await managedRuntimeParent(repo, home);
+  if (!parent) return;
+  const release = path.basename(repo);
+  const destination = path.join(home, "desktop", "runtime-recovery", release);
+  const directory = path.join(repo, NATIVE_RUNTIME_DIRECTORY);
+  const baseline = (await verificationRecord(directory))?.entries;
+  const saved: string[] = [];
+  for (const file of ENTRIES) {
+    const location = path.join(directory, file);
+    const info = await lstat(location).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    });
+    if (!info?.isFile()) continue;
+    // Recovery copies only files belonging to this versioned checkout.
+    if (
+      (await realpath(location)) !==
+      path.join(parent, release, NATIVE_RUNTIME_DIRECTORY, file)
+    )
+      continue;
+    const contents = await readFile(location);
+    const actual = createHash("sha256").update(contents).digest("hex");
+    if (baseline?.[file] === actual) continue;
+    // Content-addressing preserves earlier edits if recovery is interrupted or retried.
+    const backup = path.join(destination, file, actual);
+    await mkdir(path.dirname(backup), { recursive: true, mode: 0o700 });
+    await writeFile(backup, contents, { mode: 0o600 });
+    saved.push(file);
+  }
+  if (saved.length) return { destination, files: saved };
+}
+
 // Throws unless every file the manifest lists has its size and, unless
 // sizesOnly, its sha256.
 export async function verifyNativeRuntime(
@@ -156,6 +240,8 @@ export async function verifyNativeRuntime(
   manifest: NativeRuntime,
   signal?: AbortSignal,
   sizesOnly = false,
+  releaseEntries?: Record<string, string>,
+  managed = false,
 ): Promise<void> {
   const entries = Object.entries(manifest.files);
   let next = 0;
@@ -164,13 +250,32 @@ export async function verifyNativeRuntime(
       signal?.throwIfAborted();
       const [file, item] = entries[next++]!;
       const location = path.join(directory, ...file.split("/"));
-      const info = await stat(location).catch(() => undefined);
+      const info = await stat(location).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+        },
+      );
+      const releaseHash = releaseEntries?.[file];
+      if (!info?.isFile())
+        throw new Error(
+          `Missing Native runtime file ${file} (expected SHA-256 ${releaseHash ?? item.sha256}).`,
+        );
       if (
-        !info?.isFile() ||
-        info.size !== item.bytes ||
-        (!sizesOnly && (await digest(location)) !== item.sha256)
+        sizesOnly &&
+        !releaseHash &&
+        !(managed && ENTRIES.includes(file)) &&
+        info.size === item.bytes
       )
-        throw new Error(`${file} does not match its Native runtime manifest.`);
+        continue;
+      const actual = await digest(location);
+      if (releaseHash && actual !== releaseHash)
+        throw new Error(
+          `Local modifications detected in ${file} (release SHA-256 ${releaseHash}, actual ${actual}).`,
+        );
+      if (info.size !== item.bytes || actual !== item.sha256)
+        throw new Error(
+          `Local Native runtime file ${file} differs from its manifest (expected SHA-256 ${item.sha256}, actual ${actual}).`,
+        );
     }
   };
   // Stop assigning files after a mismatch, then drain the active reads before
@@ -190,14 +295,19 @@ export async function verifyNativeRuntime(
 // Whether the checkout has a runtime for this computer, built from its own
 // source package, that verifies. One that does not is removed, so Native
 // installs the checkout's packages and runs its development servers instead.
-// A runtime recorded as verified for this files.json is checked by size.
+// A matching record skips hashing dependencies; release entry hashes are checked.
 export async function checkNativeRuntime(
   repo: string,
   expected: {
     target?: string;
     signal?: AbortSignal;
+    managedRelease?: boolean;
+    invalid?: (error: Error) => void | Promise<void>;
     // How the runtime was checked, for the install log.
-    checked?: (how: "sizes" | "hashes", files: number) => void;
+    checked?: (
+      how: "sizes" | "sizes_and_entries" | "hashes",
+      files: number,
+    ) => void;
   } = {},
 ): Promise<"absent" | "verified" | "removed"> {
   const directory = path.join(repo, NATIVE_RUNTIME_DIRECTORY);
@@ -207,16 +317,30 @@ export async function checkNativeRuntime(
     if (!current) return "absent";
     const { manifest, sha256 } = current;
     if (manifest.target !== target) throw new Error("another target");
-    const recorded = (await verifiedFor(directory)) === sha256;
-    await verifyNativeRuntime(directory, manifest, expected.signal, recorded);
+    const record = await verificationRecord(directory);
+    const recorded = record?.files === sha256;
+    await verifyNativeRuntime(
+      directory,
+      manifest,
+      expected.signal,
+      recorded,
+      record?.entries,
+      expected.managedRelease,
+    );
     if (!recorded)
       await markNativeRuntimeVerified(directory).catch(() => undefined);
     expected.checked?.(
-      recorded ? "sizes" : "hashes",
+      !recorded
+        ? "hashes"
+        : expected.managedRelease || record?.entries
+          ? "sizes_and_entries"
+          : "sizes",
       Object.keys(manifest.files).length,
     );
     return "verified";
-  } catch {
+  } catch (error) {
+    expected.signal?.throwIfAborted();
+    if (error instanceof Error) await expected.invalid?.(error);
     expected.signal?.throwIfAborted();
     await rm(directory, { recursive: true, force: true });
     return "removed";

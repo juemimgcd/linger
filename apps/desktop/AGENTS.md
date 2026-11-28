@@ -342,7 +342,14 @@ Gateway and runs Agents. The daemon exits with the app.
   still starts from (`foldersInUse`; when processes cannot be listed, it
   removes nothing) and logs `local_server.source_in_use` instead. An app older than the recorded version
   (a downgrade) leaves the services on their newer source and logs
-  `local_server.source_newer_than_app`. When local models fail to come back on a
+  `local_server.source_newer_than_app`. Before replacing a managed runtime or pruning a retired release, Desktop
+  saves locally edited runtime entry files under
+  `<home>/desktop/runtime-recovery/<source-directory>/<entry>/<sha256>`.
+  For legacy releases, entry contents are checked against the current manifest, and all existing entry files are retained before replacement. A linked release directory stops staging or cold startup before replacement.
+  The log event `local_server.runtime_files_preserved` lists the paths. These
+  copies are for manual comparison; Desktop runs the new release. For a maintained
+  source change, select a developer checkout with `LINGER_CHECKOUT`.
+  When local models fail to come back on a
   resume, the installer still brings up the services and reports
   `details.localModelsDegraded`, which the desktop logs as
   `local_server.local_models_unavailable` and exposes on
