@@ -29,6 +29,20 @@ export function readMemoryConfig(
   });
 }
 
+/** Per-attempt deadline supported by the Computer's model invocation protocol. */
+export function readDayReadTimeoutMs(
+  environment: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = environment.MEMORY_DAY_READ_TIMEOUT_MS?.trim();
+  if (!raw) return 15 * 60_000;
+  const timeout = Number(raw);
+  if (!Number.isSafeInteger(timeout) || timeout < 1_000 || timeout > 14_400_000)
+    throw new RangeError(
+      "MEMORY_DAY_READ_TIMEOUT_MS must be an integer from 1000 to 14400000.",
+    );
+  return timeout;
+}
+
 function requiredServiceCredential(environment: NodeJS.ProcessEnv): string {
   const credential = serviceCredential("node-services-internal", environment);
   if (!credential) throw new TypeError("LINGER_SECRET_SEED is required");

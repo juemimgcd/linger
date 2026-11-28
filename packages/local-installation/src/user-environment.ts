@@ -15,6 +15,7 @@ export const USER_ENVIRONMENT_KEYS = [
   "SONIOX_API_KEY",
   "XAI_API_KEY",
   "TZ",
+  "MEMORY_DAY_READ_TIMEOUT_MS",
 ] as const;
 export type UserEnvironmentKey = (typeof USER_ENVIRONMENT_KEYS)[number];
 export type UserEnvironment = Partial<Record<UserEnvironmentKey, string>>;
@@ -33,6 +34,8 @@ SONIOX_API_KEY=
 XAI_API_KEY=
 # Time zone of the services, for example America/New_York.
 TZ=
+# Optional deadline in milliseconds for one Daily model attempt.
+# MEMORY_DAY_READ_TIMEOUT_MS=900000
 `;
 
 export function userEnvironmentFile(root: string): string {
@@ -117,19 +120,50 @@ export async function readUserEnvironment(
   return values;
 }
 
+/** The same precedence applies when starting services and deciding whether they need a restart. */
+export async function effectiveUserEnvironment(
+  root: string,
+  checkout?: string,
+  onWarning?: (message: string) => void,
+): Promise<Record<string, string>> {
+  let supplied: NodeJS.Dict<string> = {};
+  if (checkout) {
+    const selected = path.resolve(
+      checkout,
+      process.env.LOCAL_ENV_FILE || ".env",
+    );
+    try {
+      supplied = parseEnv(await readFile(selected, "utf8"));
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== "ENOENT" ||
+        process.env.LOCAL_ENV_FILE
+      )
+        throw new Error("Cannot read source environment file.", {
+          cause: error,
+        });
+    }
+  }
+  return {
+    ...supplied,
+    ...(await readUserEnvironment(root, onWarning)),
+  };
+}
+
 /**
- * Whether user.env holds other keys than the generated configuration the
+ * Whether the effective user settings differ from the configuration the
  * services last started with, so they need a restart to take them.
  */
 export async function userEnvironmentPending(
   instance: Instance,
+  checkout?: string,
 ): Promise<boolean> {
   const generated = await readPrivate(path.join(instance.root, "native.env"));
   if (generated === undefined) return true;
   const applied = parseEnv(generated);
-  const wanted = await readUserEnvironment(instance.root);
+  const wanted = await effectiveUserEnvironment(instance.root, checkout);
   return USER_ENVIRONMENT_KEYS.some(
-    (key) => (wanted[key] ?? "") !== (applied[key]?.trim() ?? ""),
+    (key) => (wanted[key] ?? "") !== (applied[key] ?? ""),
   );
 }
 

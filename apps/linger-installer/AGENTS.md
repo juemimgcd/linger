@@ -54,8 +54,8 @@ checkout omits it and prepares the runtime in full, sequentially) so an already-
 is reused after one status check, runtime/foundation preparation overlaps
 service startup, and inspected runtime descriptors are passed directly to
 `instanceRuntime` without a second status probe. It also restarts running
-services when the instance's `user.env` no longer
-matches the configuration they started with, or when `--source-repo` names
+services when the effective settings from the checkout environment and the instance's
+`user.env` differ from the configuration they started with, or when `--source-repo` names
 another checkout than the instance's. An instance follows a new checkout only
 once its services are ready on it: until then `instance.json` keeps naming the
 checkout they run from, the new checkout's migrations run only after blocking

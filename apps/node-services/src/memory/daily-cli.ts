@@ -4,6 +4,7 @@ import path from "node:path";
 import { isMainModule } from "../paths.js";
 import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { loadAnotherMeSubjects } from "./collector.js";
+import { readDayReadTimeoutMs } from "./config.js";
 import { closeMemoryDatabase } from "./database.js";
 import { localTimeZone, previousDate } from "./date.js";
 import {
@@ -12,7 +13,8 @@ import {
   writeJsonFile,
   writeTextFile,
 } from "./fs-utils.js";
-import { runValidatedMemoryModelUpdate } from "./llm.js";
+import { estimateTokens, taskTokens } from "../memory-agent.js";
+import { memoryContextWindow, runValidatedMemoryModelUpdate } from "./llm.js";
 import {
   COMPUTER_OFFLINE_MESSAGE,
   isComputerOffline,
@@ -25,7 +27,7 @@ import { dreamProactiveForSubject } from "./proactive-dreaming.js";
 import { renderSyncPolicyBoundary, type PromptArtifacts } from "./prompt.js";
 import { memoryOutputPrefixes } from "./sync-policy.js";
 import type { AnotherMeSubject, MemoryUpdateOutput } from "./types.js";
-import { writeMemoryLog } from "./run-telemetry.js";
+import { dailyModelTimeoutLog, writeMemoryLog } from "./run-telemetry.js";
 import { runDayRead } from "./day-read.js";
 import { updateDailyTrackingItems } from "./tracking-items.js";
 import {
@@ -171,21 +173,51 @@ async function runDailyForSubject(
 export async function writeDailyReport(
   options: DailyOptions,
   collection?: DailyCollection,
+  timeoutMs = readDayReadTimeoutMs(),
+  inputBudget?: number,
 ): Promise<string | undefined> {
   const evidence = collection ?? (await collectAndPersistDaily(options, false));
   if (evidence.sessionFiles.length === 0) return undefined;
   const artifacts = dailyArtifacts(options);
-  await writeDailyPrompt(options, evidence, artifacts);
-  const outputPath = await runValidatedMemoryModelUpdate(
-    {
-      tenantId: options.subject.tenantId,
-      ownerActorId: options.subject.representedHumanActorId,
-    },
-    artifacts,
-    async (candidatePath) => {
-      await prepareDailyOutput(options, evidence, candidatePath);
-    },
-  );
+  const owner = {
+    tenantId: options.subject.tenantId,
+    ownerActorId: options.subject.representedHumanActorId,
+  };
+  const budget = inputBudget ?? taskTokens(await memoryContextWindow(owner));
+  let outputPath: string;
+  try {
+    const { prompt, schema } = await dailyPrompt(options, evidence);
+    const tokens =
+      estimateTokens(prompt) + estimateTokens(JSON.stringify(schema));
+    if (tokens > budget)
+      throw new Error(
+        `Daily report for ${options.date} needs about ${tokens} input tokens, exceeding the model budget of ${budget}.`,
+      );
+    await writeTextFile(artifacts.promptPath, prompt);
+    await writeJsonFile(artifacts.schemaPath, schema);
+    outputPath = await runValidatedMemoryModelUpdate(
+      owner,
+      artifacts,
+      async (candidatePath) => {
+        await prepareDailyOutput(options, evidence, candidatePath);
+      },
+      { timeoutMs },
+    );
+  } catch (cause) {
+    if (!(cause instanceof ModelCallError) || cause.kind !== "timed_out")
+      throw cause;
+    const bytes = Buffer.byteLength(JSON.stringify(evidence, null, 2)) + 1;
+    dailyModelTimeoutLog.getStore()?.({
+      memory_subject_key: options.subject.memorySubjectKey,
+      timeout_ms: timeoutMs,
+      collection_bytes: bytes,
+    });
+    throw new ModelCallError(
+      "timed_out",
+      `Daily report for ${options.date} exceeded its ${timeoutMs} ms model deadline (collection: ${bytes} bytes).`,
+      { cause, output: cause.output },
+    );
+  }
   await applyDailyOutput(options, evidence, outputPath);
   return outputPath;
 }

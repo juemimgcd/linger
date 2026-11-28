@@ -1,6 +1,8 @@
 import { concurrencyLimit } from "./concurrency.js";
 import type { MemoryScheduleConfig } from "./config.js";
 import {
+  dailyModelTimeoutLog,
+  type DailyModelTimeout,
   memoryScheduleRunLevel,
   memorySubjectFailureLog,
   memoryWikiRefreshLog,
@@ -138,6 +140,7 @@ interface DueTask {
   /** When the task first waited for an offline Computer, in epoch ms. */
   offlineSince?: number;
   terminalReason?: string;
+  dailyTimeout?: DailyModelTimeout;
 }
 
 export class MemoryScheduler {
@@ -286,6 +289,7 @@ export class MemoryScheduler {
         due.retrySubjects ??
         (due.input.memorySubjectKey ? [due.input.memorySubjectKey] : []),
       attempts: due.attempts ?? 0,
+      ...(due.dailyTimeout && { daily_timeout: due.dailyTimeout }),
     });
     return {
       exhausted: [...this.#failed.values()].map((due) => ({
@@ -331,6 +335,7 @@ export class MemoryScheduler {
       // A revived task starts over without its previous terminal reason.
       const { terminalReason, ...due } = this.#failed.get(key)!;
       void terminalReason;
+      delete due.dailyTimeout;
       this.#failed.delete(key);
       this.#pending.set(key, { ...due, attempts: 0, nextAttemptAt: this.#now });
     }
@@ -756,13 +761,20 @@ export class MemoryScheduler {
     };
     const subjectFailures: MemorySubjectFailure[] = [];
     try {
+      delete due.dailyTimeout;
       // Record the intent before side effects; a crash replays only unsettled work.
       await this.#persistCalendar();
-      await memoryWikiRefreshLog.run(wikiRefreshes, () =>
-        memorySubjectFailureLog.run(subjectFailures, () =>
-          this.#runSubjects(due, carried, subjectFailures),
-        ),
-      );
+      const runSubjects = () =>
+        memoryWikiRefreshLog.run(wikiRefreshes, () =>
+          memorySubjectFailureLog.run(subjectFailures, () =>
+            this.#runSubjects(due, carried, subjectFailures),
+          ),
+        );
+      if (due.input.task === "daily") {
+        await dailyModelTimeoutLog.run((detail) => {
+          due.dailyTimeout = detail;
+        }, runSubjects);
+      } else await runSubjects();
       if (subjectFailures.length)
         throw new Error("Some AnotherMe subjects require retry");
       attachRunTelemetry(run, subjectFailures);

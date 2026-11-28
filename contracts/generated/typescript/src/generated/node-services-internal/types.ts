@@ -1163,6 +1163,12 @@ export interface components {
       subjects: string[];
       attempts: number;
       terminal_reason?: string;
+      /** @description The last standalone Daily model timeout in this attempt. */
+      daily_timeout?: {
+        memory_subject_key: string;
+        timeout_ms: number;
+        collection_bytes: number;
+      };
       /** Format: date-time */
       next_attempt_at?: string;
     };

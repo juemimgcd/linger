@@ -15,7 +15,7 @@ import {
   readLiveKitSettings,
   type LiveKitSettings,
 } from "./native-livekit.js";
-import { readUserEnvironment } from "./user-environment.js";
+import { effectiveUserEnvironment } from "./user-environment.js";
 import { localAccountProvisioned } from "./account.js";
 import { latestLegacyBackup } from "./legacy-database.js";
 import {
@@ -369,28 +369,10 @@ export async function prepareSourceConfiguration(
     // The desktop installs from a source package that each update replaces,
     // so only the instance's user.env configures it; a developer's checkout
     // also supplies its own .env, under user.env.
-    let supplied: Record<string, string> = {};
-    if (!options.externalComputer) {
-      const selected = process.env.LOCAL_ENV_FILE
-        ? path.resolve(repo, process.env.LOCAL_ENV_FILE)
-        : path.join(repo, ".env");
-      try {
-        supplied = parseEnv(await readFile(selected, "utf8")) as Record<
-          string,
-          string
-        >;
-      } catch (error) {
-        if (
-          (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-          process.env.LOCAL_ENV_FILE
-        )
-          throw new Error("Cannot read source environment file.", {
-            cause: error,
-          });
-      }
-    }
-    const user = await readUserEnvironment(instance.root, (message) =>
-      warnings.push(message),
+    const supplied = await effectiveUserEnvironment(
+      instance.root,
+      options.externalComputer ? undefined : repo,
+      (message) => warnings.push(message),
     );
     const secrets = parseEnv(
       (await readPrivate(path.join(instance.root, "services.env")))!,
@@ -411,7 +393,6 @@ export async function prepareSourceConfiguration(
     }
     const generated = {
       ...supplied,
-      ...user,
       LOCAL_ENV_FILE: envFile,
       COMPUTER_RELEASE_TARGETS: `${process.platform}-${process.arch}`,
       WEB_HTTP_PORT: String(ports.web),

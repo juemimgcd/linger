@@ -8,6 +8,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import {
+  agentInstructions,
+  agentStepSchema,
   estimateTokens,
   taskTokens,
   runAgentTask,
@@ -24,6 +26,8 @@ import {
   type DailyCollection,
   type DailyOptions,
 } from "./daily-cli.js";
+import { ModelCallError } from "../runtime-model-call.js";
+import { readDayReadTimeoutMs } from "./config.js";
 import { memoryDatabase } from "./database.js";
 import { memoryContextWindow, runMemoryModelChain } from "./llm.js";
 import { promptRoot } from "./paths.js";
@@ -46,9 +50,6 @@ import {
 import { projectUserMemory, syncDailyMemory } from "./user-memory-sync.js";
 
 const LIMITS = { steps: 3, actions: 4, output: 12_000, result: 3_000 };
-// A step normally answers within about a minute; a stalled Runtime turn is
-// cut here and retried within the Memory kind's attempts.
-const STEP_TIMEOUT_MS = 5 * 60_000;
 
 export interface DayReadResult {
   /** The Daily file, when one was written. */
@@ -65,6 +66,7 @@ export async function runDayRead(
   collection: DailyCollection,
   store: UserMemoryStore = postgresUserMemoryStore(memoryDatabase()),
 ): Promise<DayReadResult> {
+  const timeoutMs = readDayReadTimeoutMs();
   const owner = {
     tenantId: options.subject.tenantId,
     ownerActorId: options.subject.representedHumanActorId,
@@ -92,6 +94,7 @@ export async function runDayRead(
     daily.prompt,
     userMemoryEditSchema(evidence.map(({ ref }) => ref)),
     daily.schema,
+    timeoutMs,
   );
   const input = JSON.stringify({
     human: options.subject.representedHumanDisplayName,
@@ -102,12 +105,13 @@ export async function runDayRead(
   });
   const loopTokens = taskTokens(await memoryContextWindow(owner));
   if (
-    estimateTokens(task.instructions) +
+    estimateTokens(agentInstructions(task)) +
+      estimateTokens(JSON.stringify(agentStepSchema(task))) +
       estimateTokens(input) +
       LIMITS.steps * (LIMITS.output + LIMITS.result) >
     loopTokens
   )
-    return separate(options, collection);
+    return separate(options, collection, store, timeoutMs, loopTokens);
 
   const staged: {
     memory?: {
@@ -194,15 +198,34 @@ export async function runDayRead(
         maxInputTokens: loopTokens,
         environment,
       }),
-  );
-  writeMemoryLog("memory_day_read", {
-    memory_subject_key: options.subject.memorySubjectKey,
-    date: options.date,
-    steps: result.steps.length,
-    accepted: result.accepted,
-    rejected: result.rejected,
-    duration_ms: Date.now() - startedAt,
+  ).catch((error: unknown) => {
+    if (!(error instanceof ModelCallError) || error.kind !== "timed_out")
+      throw error;
+    writeMemoryLog(
+      "memory_day_read_timeout",
+      {
+        memory_subject_key: options.subject.memorySubjectKey,
+        date: options.date,
+        timeout_ms: timeoutMs,
+        collection_bytes:
+          Buffer.byteLength(JSON.stringify(collection, null, 2)) + 1,
+      },
+      "ERROR",
+    );
+    // A later step can time out after either proposal has already been accepted.
+    return undefined;
   });
+  if (!result && !staged.daily && !staged.memory)
+    return separate(options, collection, store, timeoutMs, loopTokens);
+  if (result)
+    writeMemoryLog("memory_day_read", {
+      memory_subject_key: options.subject.memorySubjectKey,
+      date: options.date,
+      steps: result.steps.length,
+      accepted: result.accepted,
+      rejected: result.rejected,
+      duration_ms: Date.now() - startedAt,
+    });
 
   let memory = { changed: false, edits: 0, dropped: 0 };
   if (staged.memory) {
@@ -257,16 +280,30 @@ export async function runDayRead(
       );
       memory.changed = true;
     }
-  } else {
+  }
+  if (result && (!staged.daily || !staged.memory))
     writeMemoryLog(
       "memory_day_read_incomplete",
       {
         memory_subject_key: options.subject.memorySubjectKey,
         date: options.date,
-        missing: "memory.md",
+        missing: environment.unfinished?.(),
       },
       "ERROR",
     );
+  let dailyPath: string | undefined;
+  if (staged.daily) {
+    await applyCheckedDaily(options, collection, staged.daily);
+    dailyPath = collection.requiredOutputs.dailyMemoryPath;
+  } else {
+    dailyPath = await writeDailyReport(
+      options,
+      collection,
+      timeoutMs,
+      loopTokens,
+    );
+  }
+  if (!staged.memory)
     await syncDailyMemory(
       options.memoryRoot,
       options.subject,
@@ -274,37 +311,29 @@ export async function runDayRead(
       collection.sessionFiles,
       store,
     );
-  }
-  let dailyPath: string | undefined;
-  if (staged.daily) {
-    await applyCheckedDaily(options, collection, staged.daily);
-    dailyPath = collection.requiredOutputs.dailyMemoryPath;
-  } else {
-    writeMemoryLog(
-      "memory_day_read_incomplete",
-      {
-        memory_subject_key: options.subject.memorySubjectKey,
-        date: options.date,
-        missing: "daily",
-      },
-      "ERROR",
-    );
-    dailyPath = await writeDailyReport(options, collection);
-  }
   return { dailyPath, memory, merged: true };
 }
 
-/** The separate calls for a day too large for one task. */
+/** The separate calls for a day too large or too slow for one task. */
 async function separate(
   options: DailyOptions,
   collection: DailyCollection,
+  store: UserMemoryStore,
+  timeoutMs: number,
+  budget: number,
 ): Promise<DayReadResult> {
-  const dailyPath = await writeDailyReport(options, collection);
+  const dailyPath = await writeDailyReport(
+    options,
+    collection,
+    timeoutMs,
+    budget,
+  );
   await syncDailyMemory(
     options.memoryRoot,
     options.subject,
     options.date,
     collection.sessionFiles,
+    store,
   );
   return {
     dailyPath,
@@ -318,6 +347,7 @@ function dayReadTask(
   dailyRules: string,
   memorySchema: Record<string, unknown>,
   dailySchema: Record<string, unknown>,
+  timeoutMs: number,
 ): AgentTask {
   return {
     name: "memory.day_read",
@@ -344,6 +374,6 @@ function dayReadTask(
     maxActions: LIMITS.actions,
     maxResultChars: LIMITS.result * 3,
     effort: "medium",
-    timeoutMs: STEP_TIMEOUT_MS,
+    timeoutMs,
   };
 }

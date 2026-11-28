@@ -106,7 +106,11 @@ export async function resumeSourceInstance(
         warm =
           (await engine.probe(instance, options.signal)).every(
             (check) => check.ready,
-          ) && !(await pending(instance));
+          ) &&
+          !(await pending(
+            instance,
+            options.externalComputer ? undefined : repo,
+          ));
       } finally {
         timings.probeMs = Math.max(
           0,

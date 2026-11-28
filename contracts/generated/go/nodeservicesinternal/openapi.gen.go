@@ -2388,7 +2388,14 @@ type MeetingFiles struct {
 
 // MemoryCalendarFailure defines model for MemoryCalendarFailure.
 type MemoryCalendarFailure struct {
-	Attempts      int                   `json:"attempts"`
+	Attempts int `json:"attempts"`
+
+	// DailyTimeout The last standalone Daily model timeout in this attempt.
+	DailyTimeout *struct {
+		CollectionBytes  int    `json:"collection_bytes"`
+		MemorySubjectKey string `json:"memory_subject_key"`
+		TimeoutMs        int    `json:"timeout_ms"`
+	} `json:"daily_timeout,omitempty"`
 	Key           MemoryCalendarTaskKey `json:"key"`
 	NextAttemptAt *time.Time            `json:"next_attempt_at,omitempty"`
 

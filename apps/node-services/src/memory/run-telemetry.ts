@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import type { components } from "@linger/wire-contracts/node-services-internal/types";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 // eslint-disable-next-line @typescript-eslint/consistent-type-definitions -- needs an implicit index signature
@@ -15,6 +16,13 @@ export interface MemoryWikiRefresh {
 }
 
 export type MemoryLogLevel = "ERROR" | "INFO";
+
+export type DailyModelTimeout = NonNullable<
+  components["schemas"]["MemoryCalendarFailure"]["daily_timeout"]
+>;
+export const dailyModelTimeoutLog = new AsyncLocalStorage<
+  (detail: DailyModelTimeout) => void
+>();
 
 export const memorySubjectFailureLog = new AsyncLocalStorage<
   MemorySubjectFailure[]

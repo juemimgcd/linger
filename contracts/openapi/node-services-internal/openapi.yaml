@@ -2559,6 +2559,18 @@ components:
         terminal_reason:
           type: string
           maxLength: 300
+        daily_timeout:
+          type: object
+          description: The last standalone Daily model timeout in this attempt.
+          additionalProperties: false
+          required: [memory_subject_key, timeout_ms, collection_bytes]
+          properties:
+            memory_subject_key:
+              type: string
+            timeout_ms:
+              type: integer
+            collection_bytes:
+              type: integer
         next_attempt_at:
           type: string
           format: date-time
